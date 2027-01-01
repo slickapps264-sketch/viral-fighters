@@ -1,0 +1,108 @@
+name: Android Build
+on:
+  push:
+    paths:
+      - "*.zip"
+      - ".github/workflows/android_build.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: android-build-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  GODOT: "4.6"
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip the project
+        run: |
+          # Multi-part upload: every zip in repo root is merged into one project,
+          # so a big game can ship as several <25MB parts (part1, part2, ...).
+          ls *.zip >/dev/null 2>&1 || { echo "No project zip found in repo root"; exit 1; }
+          mkdir -p project
+          for ZIP in $(ls -1 *.zip | sort); do
+            echo "Merging part: $ZIP"
+            unzip -o -q "$ZIP" -d project
+          done
+          test -f project/project.godot || { echo "project.godot not at zip root"; ls -R project | head -50; exit 1; }
+          ls project
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - run: $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-36" "build-tools;36.1.0"
+      - name: Godot, templates, editor settings
+        run: |
+          URL=https://github.com/godotengine/godot/releases/download/$GODOT-stable
+          wget -q $URL/Godot_v$GODOT-stable_linux.x86_64.zip $URL/Godot_v$GODOT-stable_export_templates.tpz
+          unzip -q Godot_v$GODOT-stable_linux.x86_64.zip
+          sudo mv Godot_v$GODOT-stable_linux.x86_64 /usr/local/bin/godot
+          mkdir -p ~/.local/share/godot/export_templates ~/.config/godot
+          unzip -q Godot_v$GODOT-stable_export_templates.tpz
+          mv templates ~/.local/share/godot/export_templates/$GODOT.stable
+          rm Godot_v$GODOT-stable_linux.x86_64.zip Godot_v$GODOT-stable_export_templates.tpz
+          printf '[gd_resource type="EditorSettings" format=3]\n\n[resource]\nexport/android/android_sdk_path = "%s"\nexport/android/java_sdk_path = "%s"\n' "$ANDROID_HOME" "$JAVA_HOME" > ~/.config/godot/editor_settings-$GODOT.tres
+      - name: Signing key (secrets, or throwaway test key)
+        env:
+          B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STOREPASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEYPASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          KS=$RUNNER_TEMP/release.p12
+          if [ -n "$B64" ]; then
+            echo "$B64" | base64 -d > $RUNNER_TEMP/in.ks
+            keytool -importkeystore -noprompt -srckeystore $RUNNER_TEMP/in.ks -srcstorepass "$STOREPASS" -srcalias "$ALIAS" -srckeypass "${KEYPASS:-$STOREPASS}" -destkeystore $KS -deststoretype PKCS12 -deststorepass "$STOREPASS" -destkeypass "$STOREPASS"
+            echo "KIND=release" >> $GITHUB_ENV
+          else
+            STOREPASS=testonly123; ALIAS=test
+            keytool -genkeypair -keystore $KS -storetype PKCS12 -alias $ALIAS -storepass $STOREPASS -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Test Only"
+            echo "KIND=TEST-KEY-do-not-upload" >> $GITHUB_ENV
+            echo "::warning::No signing secrets: signed with a throwaway key. Do not upload this build."
+          fi
+          echo "GODOT_ANDROID_KEYSTORE_RELEASE_PATH=$KS" >> $GITHUB_ENV
+          echo "GODOT_ANDROID_KEYSTORE_RELEASE_USER=$ALIAS" >> $GITHUB_ENV
+          echo "GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD=$STOREPASS" >> $GITHUB_ENV
+      - name: Android template
+        working-directory: project
+        run: |
+          mkdir -p android/build
+          unzip -q ~/.local/share/godot/export_templates/$GODOT.stable/android_source.zip -d android/build
+          echo "$GODOT.stable" > android/.build_version
+          touch android/build/.gdignore
+      - name: Validate and export
+        working-directory: project
+        run: |
+          sed -i "s/^version\/code=.*/version\/code=$GITHUB_RUN_NUMBER/g" export_presets.cfg
+          python3 tools/check_project.py
+          godot --headless --import
+          godot --headless --quit-after 180 2>&1 | tee run.log
+          ! grep -E "SCRIPT ERROR|Parse Error|Failed to load" run.log
+          mkdir -p build
+          godot --headless --export-release "Android" build/ViralFighters.aab
+          test -s build/ViralFighters.aab
+          godot --headless --export-release "Android APK" build/ViralFighters.apk
+          test -s build/ViralFighters.apk
+      - name: Check 16 KB alignment
+        working-directory: project
+        run: |
+          unzip -q build/ViralFighters.aab 'base/lib/*' -d check
+          found=0
+          for so in check/base/lib/*/*.so; do
+            found=1
+            readelf -lW $so | awk '$1=="LOAD" && $NF!="0x4000" && $NF!="0x10000" {bad=1} END {exit bad}' || { echo "Not 16 KB aligned: $so"; exit 1; }
+          done
+          test "$found" = 1
+      - name: Zip
+        working-directory: project
+        run: |
+          mv build/ViralFighters.aab build/ViralFighters-$KIND.aab
+          mv build/ViralFighters.apk build/ViralFighters-$KIND.apk
+          zip -r ViralFighters-build.zip project.godot export_presets.cfg icon.png assets scenes scripts tools store README.md AUDIT.md LAUNCH.md PRIVACY.md .gitignore build/*.aab build/*.apk
+      - uses: actions/upload-artifact@v4
+        with: { name: "aab-${{ env.KIND }}", path: project/build/*.aab, if-no-files-found: error }
+      - uses: actions/upload-artifact@v4
+        with: { name: "test-apk-${{ env.KIND }}", path: project/build/*.apk, if-no-files-found: error }
+      - uses: actions/upload-artifact@v4
+        with: { name: project-zip, path: project/ViralFighters-build.zip, if-no-files-found: error }
