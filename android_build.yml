@@ -1,5 +1,4 @@
-name:.github/workflows/android_build.yml
-
+name: Android Build
 on:
   push:
     paths:
